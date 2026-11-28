@@ -50,7 +50,7 @@ class AsaasClientTest {
             }
         });
         servidor.start();
-        return new AsaasClient("http://127.0.0.1:" + servidor.getAddress().getPort(), API_KEY, Duration.ofSeconds(2));
+        return novoCliente("http://127.0.0.1:" + servidor.getAddress().getPort(), Duration.ofSeconds(2));
     }
 
     @Test
@@ -94,8 +94,8 @@ class AsaasClientTest {
         AsaasClient cliente = clienteContra("/payments", 401, "{\"errors\":[{\"code\":\"invalid_access_token\"}]}");
 
         assertThatThrownBy(() -> cliente.cobrar("cus_000123", "tok_abc", 2990, "chave-1"))
-                .isInstanceOf(GatewayIndisponivelException.class)
-                .extracting(e -> ((GatewayIndisponivelException) e).cobrancaPodeTerOcorrido()).isEqualTo(false);
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.cobrancaPodeTerOcorrido()).isEqualTo(false));
     }
 
     @Test
@@ -103,8 +103,8 @@ class AsaasClientTest {
         AsaasClient cliente = clienteContra("/payments", 500, "{\"errors\":[{\"code\":\"internal_error\"}]}");
 
         assertThatThrownBy(() -> cliente.cobrar("cus_000123", "tok_abc", 2990, "chave-1"))
-                .isInstanceOf(GatewayIndisponivelException.class)
-                .extracting(e -> ((GatewayIndisponivelException) e).cobrancaPodeTerOcorrido()).isEqualTo(true);
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.cobrancaPodeTerOcorrido()).isEqualTo(true));
     }
 
     @Test
@@ -112,17 +112,17 @@ class AsaasClientTest {
         AsaasClient cliente = clienteContra("/payments", 200, "{\"status\":\"CONFIRMED\"}");
 
         assertThatThrownBy(() -> cliente.cobrar("cus_000123", "tok_abc", 2990, "chave-1"))
-                .isInstanceOf(GatewayIndisponivelException.class)
-                .extracting(e -> ((GatewayIndisponivelException) e).cobrancaPodeTerOcorrido()).isEqualTo(true);
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.cobrancaPodeTerOcorrido()).isEqualTo(true));
     }
 
     @Test
     void dadoAsaasForaDoAr_quandoCobrar_entaoGatewayIndisponivelSemCobranca() throws IOException {
-        AsaasClient cliente = new AsaasClient("http://127.0.0.1:" + portaFechada(), API_KEY, Duration.ofMillis(500));
+        AsaasClient cliente = novoCliente("http://127.0.0.1:" + portaFechada(), Duration.ofMillis(500));
 
         assertThatThrownBy(() -> cliente.cobrar("cus_000123", "tok_abc", 2990, "chave-1"))
-                .isInstanceOf(GatewayIndisponivelException.class)
-                .extracting(e -> ((GatewayIndisponivelException) e).cobrancaPodeTerOcorrido()).isEqualTo(false);
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.cobrancaPodeTerOcorrido()).isEqualTo(false));
     }
 
     @Test
@@ -138,12 +138,46 @@ class AsaasClientTest {
             troca.close();
         });
         servidor.start();
-        AsaasClient cliente = new AsaasClient("http://127.0.0.1:" + servidor.getAddress().getPort(), API_KEY,
-                Duration.ofMillis(300));
+        AsaasClient cliente = novoCliente("http://127.0.0.1:" + servidor.getAddress().getPort(), Duration.ofMillis(300));
 
         assertThatThrownBy(() -> cliente.cobrar("cus_000123", "tok_abc", 2990, "chave-1"))
-                .isInstanceOf(GatewayIndisponivelException.class)
-                .extracting(e -> ((GatewayIndisponivelException) e).cobrancaPodeTerOcorrido()).isEqualTo(true);
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.cobrancaPodeTerOcorrido()).isEqualTo(true));
+    }
+
+    /** Timeout de conexão em 1/4 do de leitura, como em produção (3s x 10s): o construtor exige menor. */
+    private static AsaasClient novoCliente(String baseUrl, Duration timeout) {
+        return new AsaasClient(baseUrl, API_KEY, timeout, timeout.dividedBy(4));
+    }
+
+    @Test
+    void dadoCobrancaCriadaEmAnaliseDeRisco_quandoCobrar_entaoGatewayIndisponivelComResultadoIncerto()
+            throws IOException {
+        AsaasClient cliente = clienteContra("/payments", 200,
+                "{\"id\":\"pay_000456\",\"status\":\"AWAITING_RISK_ANALYSIS\"}");
+
+        assertThatThrownBy(() -> cliente.cobrar("cus_000123", "tok_abc", 2990, "chave-1"))
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.cobrancaPodeTerOcorrido()).isTrue());
+    }
+
+    @Test
+    void dadoAsaasInacessivelSemRespostaDeConexao_quandoCobrar_entaoGatewayIndisponivelSemCobranca() {
+        // 10.255.255.1 não é roteável: o SYN se perde e vence o timeout de conexão (ou a rede recusa na hora).
+        // Em nenhum dos dois casos a requisição saiu, então não pode virar "resultado incerto".
+        AsaasClient cliente = new AsaasClient("http://10.255.255.1", API_KEY, Duration.ofSeconds(2),
+                Duration.ofMillis(200));
+
+        assertThatThrownBy(() -> cliente.cobrar("cus_000123", "tok_abc", 2990, "chave-1"))
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.cobrancaPodeTerOcorrido()).isFalse());
+    }
+
+    @Test
+    void dadoTimeoutDeConexaoNaoMenorQueOdeLeitura_quandoConstruir_entaoRecusaSubir() {
+        assertThatThrownBy(() -> new AsaasClient("http://127.0.0.1", API_KEY, Duration.ofSeconds(3),
+                Duration.ofSeconds(3)))
+                .isInstanceOf(IllegalStateException.class);
     }
 
     private int portaFechada() throws IOException {
@@ -161,7 +195,7 @@ class AsaasClientTest {
         int portaFechada = servidor.getAddress().getPort();
         servidor.stop(0);
         servidor = null;
-        AsaasClient cliente = new AsaasClient("http://127.0.0.1:" + portaFechada, API_KEY, Duration.ofMillis(500));
+        AsaasClient cliente = novoCliente("http://127.0.0.1:" + portaFechada, Duration.ofMillis(500));
 
         assertThatThrownBy(() -> cliente.criarCliente("Rafael Souza", "11144477735", "usuario-externo-1"))
                 .isInstanceOf(GatewayIndisponivelException.class);

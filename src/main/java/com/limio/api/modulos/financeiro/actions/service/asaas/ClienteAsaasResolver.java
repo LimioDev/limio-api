@@ -2,7 +2,10 @@ package com.limio.api.modulos.financeiro.actions.service.asaas;
 
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
 
 import com.limio.api.comum.portas.ConsultaCpfUsuario;
@@ -17,10 +20,16 @@ import com.limio.api.modulos.financeiro.excecao.GatewayIndisponivelException;
  * ainda não existir (ETI-81). Compartilhado por {@link GatewayPagamentoAsaas} (cobrar) e
  * {@code TokenizarCartaoUseCase} (tokenizar) — os dois precisam do mesmo customer, senão o token
  * tokenizado não cobra depois (o Asaas vincula o token ao customer da tokenização).
+ *
+ * <p>Duas requisições do mesmo usuário ao mesmo tempo (assinar e cadastrar cartão) podem criar o customer
+ * as duas: a segunda esbarra no índice único de {@code cliente_asaas.usuario_id} e passa a usar o customer
+ * que a primeira gravou. O customer criado a mais fica sem uso no Asaas.
  */
 @Component
 @ConditionalOnProperty(name = "financeiro.gateway.provedor", havingValue = "asaas")
 public class ClienteAsaasResolver {
+
+    private static final Logger log = LoggerFactory.getLogger(ClienteAsaasResolver.class);
 
     private final AsaasClient asaasClient;
     private final ClienteAsaasService clienteAsaasService;
@@ -43,11 +52,18 @@ public class ClienteAsaasResolver {
 
     private String criarCliente(UUID usuarioId) {
         String nome = consultaDadosUsuario.buscarPorId(usuarioId).map(DadosUsuario::nomeCompleto)
-                .orElseThrow(GatewayIndisponivelException::new);
-        String cpf = consultaCpfUsuario.cpfDe(usuarioId).orElseThrow(GatewayIndisponivelException::new);
+                .orElseThrow(GatewayIndisponivelException::naoProcessada);
+        String cpf = consultaCpfUsuario.cpfDe(usuarioId).orElseThrow(GatewayIndisponivelException::naoProcessada);
 
         String asaasCustomerId = asaasClient.criarCliente(nome, cpf, usuarioId.toString());
-        clienteAsaasService.salvar(ClienteAsaas.novo(usuarioId, asaasCustomerId));
-        return asaasCustomerId;
+        try {
+            clienteAsaasService.salvar(ClienteAsaas.novo(usuarioId, asaasCustomerId));
+            return asaasCustomerId;
+        } catch (DataIntegrityViolationException e) {
+            log.warn("customer Asaas do usuário {} criado em paralelo; {} fica sem uso", usuarioId, asaasCustomerId);
+            return clienteAsaasService.buscarPorUsuario(usuarioId)
+                    .map(ClienteAsaas::getAsaasCustomerId)
+                    .orElseThrow(GatewayIndisponivelException::naoProcessada);
+        }
     }
 }

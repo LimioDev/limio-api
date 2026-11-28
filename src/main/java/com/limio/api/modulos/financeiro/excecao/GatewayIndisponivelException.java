@@ -17,14 +17,14 @@ public class GatewayIndisponivelException extends NegocioException {
 
     private final boolean cobrancaPodeTerOcorrido;
 
-    /** O gateway não processou a requisição: nada foi cobrado. */
-    public GatewayIndisponivelException() {
-        this(false);
-    }
-
     private GatewayIndisponivelException(boolean cobrancaPodeTerOcorrido) {
         super(CodigoErro.GATEWAY_INDISPONIVEL, HttpStatus.SERVICE_UNAVAILABLE, CodigoErro.GATEWAY_INDISPONIVEL.mensagemPadrao());
         this.cobrancaPodeTerOcorrido = cobrancaPodeTerOcorrido;
+    }
+
+    /** O gateway comprovadamente não processou a requisição (conexão não abriu, chave recusada): nada foi cobrado. */
+    public static GatewayIndisponivelException naoProcessada() {
+        return new GatewayIndisponivelException(false);
     }
 
     /** A requisição chegou ao gateway, mas a resposta se perdeu ou veio inválida: a cobrança pode ter ocorrido. */

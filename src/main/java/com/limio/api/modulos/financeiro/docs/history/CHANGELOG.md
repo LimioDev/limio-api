@@ -121,3 +121,24 @@ O front do ETI-82 (limio-app#36) achou dois problemas ao integrar; o terceiro ap
   separava 401/403; 500/502/503 caíam em `PAGAMENTO_RECUSADO`, contrariando o javadoc do `AsaasClient`.
   Agora 5xx é `GATEWAY_INDISPONIVEL` com resultado incerto.
 - Sem migration: `cobranca.status` é `VARCHAR(10)` sem `CHECK`, e `FALHOU` cabe.
+
+## 2026-11 — correções de review da PR #50 (ETI-139)
+
+- **Cartão novo aprovado sem `creditCard` na resposta não derruba mais a confirmação.** `meio_pagamento.bandeira`
+  e `ultimos4` são `NOT NULL`; gravar os dois nulos estourava a transação do `confirmar` depois de o Asaas ter
+  cobrado, e a assinatura ficava `PENDENTE`. Agora o cartão novo só é gravado com bandeira e últimos 4; sem eles,
+  fica o que já estava salvo (o `TokenizarCartaoUseCase` já gravou o mesmo token no fluxo do app).
+- **Só `CONFIRMED`/`RECEIVED` ativam o GOLD.** Cobrança criada com outro status (`PENDING`,
+  `AWAITING_RISK_ANALYSIS`) é resultado incerto: a pendência espera o aviso do webhook (ETI-85), em vez de ativar
+  o plano e emitir recibo sem a cobrança estar confirmada.
+- **`asaas.connect-timeout` (3s) separado de `asaas.timeout` (10s).** O timer de leitura do Spring começa a contar
+  já na conexão; com os dois iguais, um Asaas inacessível podia virar "resultado incerto" sem nenhum byte enviado.
+  O `AsaasClient` recusa subir se o de conexão não for menor.
+- **Falha antes do `/payments` é "não processada".** Erro ao resolver o customer (ex.: dois requests criando o
+  customer ao mesmo tempo) desfaz a pendência em vez de deixá-la presa. O `ClienteAsaasResolver` trata a corrida
+  usando o customer que a outra requisição gravou. Se o próprio desfazer falhar, a falha vai como suprimida e no
+  log, e a exceção do gateway continua sendo a que sobe.
+- `GatewayIndisponivelException` ganhou `naoProcessada()` ao lado de `resultadoIncerto()`, com construtor privado:
+  o significado aparece onde a exceção é criada.
+- `externalReference` não é idempotência no Asaas (ele aceita duas cobranças com o mesmo valor); serve pro webhook
+  achar a `Cobranca`. Quem evita cobrar duas vezes é a pendência `PENDENTE`.

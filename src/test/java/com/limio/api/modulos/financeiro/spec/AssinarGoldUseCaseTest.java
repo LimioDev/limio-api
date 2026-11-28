@@ -6,7 +6,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -142,14 +144,14 @@ class AssinarGoldUseCaseTest {
 
     private AssinaturaGold ultimaAssinaturaSalva(UUID id) {
         ArgumentCaptor<AssinaturaGold> captor = ArgumentCaptor.forClass(AssinaturaGold.class);
-        verify(assinaturaGoldService, org.mockito.Mockito.atLeastOnce()).salvar(captor.capture());
+        verify(assinaturaGoldService, atLeastOnce()).salvar(captor.capture());
         return captor.getAllValues().stream().filter(a -> a.getId().equals(id)).reduce((primeira, ultima) -> ultima)
                 .orElseThrow();
     }
 
     private Cobranca ultimaCobrancaSalva(UUID id) {
         ArgumentCaptor<Cobranca> captor = ArgumentCaptor.forClass(Cobranca.class);
-        verify(cobrancaService, org.mockito.Mockito.atLeastOnce()).salvar(captor.capture());
+        verify(cobrancaService, atLeastOnce()).salvar(captor.capture());
         return captor.getAllValues().stream().filter(c -> c.getId().equals(id)).reduce((primeira, ultima) -> ultima)
                 .orElseThrow();
     }
@@ -170,7 +172,7 @@ class AssinarGoldUseCaseTest {
         verify(meioPagamentoService).salvarOuSubstituir(USUARIO_ID, TOKEN, "VISA", "9876");
 
         ArgumentCaptor<Cobranca> cobrancaCaptor = ArgumentCaptor.forClass(Cobranca.class);
-        verify(cobrancaService, org.mockito.Mockito.times(2)).salvar(cobrancaCaptor.capture());
+        verify(cobrancaService, times(2)).salvar(cobrancaCaptor.capture());
         Cobranca cobrancaFinal = cobrancaCaptor.getAllValues().get(1);
         assertThat(cobrancaFinal.getValorCentavos()).isEqualTo(2990L);
         assertThat(cobrancaFinal.getGatewayCobrancaId()).isEqualTo("SIM-123");
@@ -198,11 +200,11 @@ class AssinarGoldUseCaseTest {
         verify(eventos, never()).publishEvent(any());
 
         ArgumentCaptor<AssinaturaGold> assinaturaCaptor = ArgumentCaptor.forClass(AssinaturaGold.class);
-        verify(assinaturaGoldService, org.mockito.Mockito.times(2)).salvar(assinaturaCaptor.capture());
+        verify(assinaturaGoldService, times(2)).salvar(assinaturaCaptor.capture());
         assertThat(assinaturaCaptor.getAllValues().get(1).estaAtiva()).isFalse();
 
         ArgumentCaptor<Cobranca> cobrancaCaptor = ArgumentCaptor.forClass(Cobranca.class);
-        verify(cobrancaService, org.mockito.Mockito.times(2)).salvar(cobrancaCaptor.capture());
+        verify(cobrancaService, times(2)).salvar(cobrancaCaptor.capture());
         assertThat(cobrancaCaptor.getAllValues().get(1).getStatus().name()).isEqualTo("RECUSADA");
     }
 
@@ -317,18 +319,18 @@ class AssinarGoldUseCaseTest {
         when(planoService.buscarAtivoPorCodigo(Plano.CODIGO_GOLD)).thenReturn(Optional.of(planoGold()));
         when(assinaturaGoldService.buscarPorUsuario(USUARIO_ID)).thenReturn(Optional.empty());
         when(gatewayPagamento.cobrar(eq(USUARIO_ID), eq(TOKEN), eq(2990L), eq("BRL"), anyString()))
-                .thenThrow(new GatewayIndisponivelException());
+                .thenThrow(GatewayIndisponivelException.naoProcessada());
         stubarPersistencia();
 
         assertThatThrownBy(() -> useCase.executar(USUARIO_ID, PapelUsuario.PRESTADOR, Plano.CODIGO_GOLD, TOKEN))
                 .isInstanceOf(GatewayIndisponivelException.class);
 
         ArgumentCaptor<AssinaturaGold> assinaturaCaptor = ArgumentCaptor.forClass(AssinaturaGold.class);
-        verify(assinaturaGoldService, org.mockito.Mockito.times(2)).salvar(assinaturaCaptor.capture());
+        verify(assinaturaGoldService, times(2)).salvar(assinaturaCaptor.capture());
         assertThat(assinaturaCaptor.getAllValues().get(1).getStatus()).isEqualTo(StatusAssinatura.CANCELADA);
 
         ArgumentCaptor<Cobranca> cobrancaCaptor = ArgumentCaptor.forClass(Cobranca.class);
-        verify(cobrancaService, org.mockito.Mockito.times(2)).salvar(cobrancaCaptor.capture());
+        verify(cobrancaService, times(2)).salvar(cobrancaCaptor.capture());
         assertThat(cobrancaCaptor.getAllValues().get(1).getStatus()).isEqualTo(StatusCobranca.FALHOU);
 
         verify(meioPagamentoService, never()).salvarOuSubstituir(any(), any(), any(), any());
@@ -360,5 +362,48 @@ class AssinarGoldUseCaseTest {
         assertThat(assinaturaCaptor.getValue().estaPendente()).isTrue();
         verify(cobrancaService).salvar(any());
         verify(assinaturaGoldService, never()).buscarPorIdOuFalhar(any());
+    }
+
+    @Test
+    void dadoCartaoNovoAprovadoSemBandeiraNaResposta_quandoAssina_entaoAtivaSemRegravarMeioPagamento() {
+        when(planoService.buscarAtivoPorCodigo(Plano.CODIGO_GOLD)).thenReturn(Optional.of(planoGold()));
+        when(assinaturaGoldService.buscarPorUsuario(USUARIO_ID)).thenReturn(Optional.empty());
+        when(gatewayPagamento.cobrar(eq(USUARIO_ID), eq(TOKEN), eq(2990L), eq("BRL"), anyString()))
+                .thenReturn(new ResultadoCobranca(true, "pay_789", null, null));
+        stubarPersistencia();
+        when(documentoFiscalService.salvar(any())).thenAnswer(chamada -> chamada.getArgument(0));
+
+        AssinaturaGold resultado = useCase.executar(USUARIO_ID, PapelUsuario.PRESTADOR, Plano.CODIGO_GOLD, TOKEN);
+
+        assertThat(resultado.estaAtiva()).isTrue();
+        verify(meioPagamentoService, never()).salvarOuSubstituir(any(), any(), any(), any());
+        ArgumentCaptor<Cobranca> cobrancaCaptor = ArgumentCaptor.forClass(Cobranca.class);
+        verify(cobrancaService, times(2)).salvar(cobrancaCaptor.capture());
+        assertThat(cobrancaCaptor.getAllValues().get(1).getStatus()).isEqualTo(StatusCobranca.APROVADA);
+        verify(eventos).publishEvent(any(GoldAssinadoEvent.class));
+    }
+
+    @Test
+    void dadoGatewayNaoProcessouEDesfazerFalha_quandoAssina_entaoRelancaOErroDoGatewayComAFalhaSuprimida() {
+        when(planoService.buscarAtivoPorCodigo(Plano.CODIGO_GOLD)).thenReturn(Optional.of(planoGold()));
+        when(assinaturaGoldService.buscarPorUsuario(USUARIO_ID)).thenReturn(Optional.empty());
+        when(gatewayPagamento.cobrar(eq(USUARIO_ID), eq(TOKEN), eq(2990L), eq("BRL"), anyString()))
+                .thenThrow(GatewayIndisponivelException.naoProcessada());
+        when(assinaturaGoldService.salvar(any())).thenAnswer(chamada -> {
+            AssinaturaGold a = chamada.getArgument(0);
+            ReflectionTestUtils.setField(a, "id", UUID.randomUUID());
+            return a;
+        });
+        when(cobrancaService.salvar(any())).thenAnswer(chamada -> {
+            Cobranca c = chamada.getArgument(0);
+            ReflectionTestUtils.setField(c, "id", UUID.randomUUID());
+            return c;
+        });
+        IllegalStateException falhaDoBanco = new IllegalStateException("banco fora do ar");
+        when(assinaturaGoldService.buscarPorIdOuFalhar(any())).thenThrow(falhaDoBanco);
+
+        assertThatThrownBy(() -> useCase.executar(USUARIO_ID, PapelUsuario.PRESTADOR, Plano.CODIGO_GOLD, TOKEN))
+                .isInstanceOfSatisfying(GatewayIndisponivelException.class,
+                        e -> assertThat(e.getSuppressed()).containsExactly(falhaDoBanco));
     }
 }

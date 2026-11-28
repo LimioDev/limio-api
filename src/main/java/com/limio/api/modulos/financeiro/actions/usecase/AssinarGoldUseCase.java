@@ -5,6 +5,8 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionOperations;
@@ -71,6 +73,8 @@ import com.limio.api.modulos.financeiro.plano.PlanoService;
 @Service
 public class AssinarGoldUseCase {
 
+    private static final Logger log = LoggerFactory.getLogger(AssinarGoldUseCase.class);
+
     private final PlanoService planoService;
     private final AssinaturaGoldService assinaturaGoldService;
     private final MeioPagamentoService meioPagamentoService;
@@ -111,11 +115,11 @@ public class AssinarGoldUseCase {
 
         ResultadoCobranca resultado;
         try {
-            resultado = gatewayPagamento.cobrar(usuarioId, reserva.gatewayToken(), reserva.valorCentavos(),
+            resultado = gatewayPagamento.cobrar(usuarioId, reserva.cartao().gatewayToken(), reserva.valorCentavos(),
                     reserva.moeda(), reserva.chaveIdempotencia());
         } catch (GatewayIndisponivelException e) {
             if (!e.cobrancaPodeTerOcorrido()) {
-                transacao.executeWithoutResult(status -> desfazerReserva(reserva));
+                desfazerReservaSemPerder(reserva, e);
             }
             throw e;
         }
@@ -131,12 +135,7 @@ public class AssinarGoldUseCase {
         Optional<AssinaturaGold> existente = assinaturaGoldService.buscarPorUsuario(usuarioId);
         existente.ifPresent(AssinarGoldUseCase::exigirSemCobrancaEmAberto);
 
-        boolean cartaoNovo = gatewayTokenInformado != null && !gatewayTokenInformado.isBlank();
-        String gatewayToken = cartaoNovo
-                ? gatewayTokenInformado
-                : meioPagamentoService.buscarPorUsuario(usuarioId)
-                        .map(MeioPagamento::getGatewayToken)
-                        .orElseThrow(CartaoNaoCadastradoException::new);
+        CartaoEscolhido cartao = escolherCartao(usuarioId, gatewayTokenInformado);
 
         Instant inicio = relogio.instant();
         Instant fim = plano.fimDoCiclo(inicio);
@@ -153,7 +152,31 @@ public class AssinarGoldUseCase {
                 .salvar(Cobranca.pendente(assinatura.getId(), plano.getPrecoCentavos(), chaveIdempotencia));
 
         return new Reserva(assinatura.getId(), cobranca.getId(), plano.getNome(), plano.getPrecoCentavos(),
-                plano.getMoeda(), fim, chaveIdempotencia, gatewayToken, cartaoNovo);
+                plano.getMoeda(), fim, chaveIdempotencia, cartao);
+    }
+
+    /** O {@code gatewayToken} da requisição, se veio; senão o do {@link MeioPagamento} salvo; senão 422. */
+    private CartaoEscolhido escolherCartao(UUID usuarioId, String gatewayTokenInformado) {
+        if (gatewayTokenInformado != null && !gatewayTokenInformado.isBlank()) {
+            return new CartaoEscolhido(gatewayTokenInformado, true);
+        }
+        return meioPagamentoService.buscarPorUsuario(usuarioId)
+                .map(meio -> new CartaoEscolhido(meio.getGatewayToken(), false))
+                .orElseThrow(CartaoNaoCadastradoException::new);
+    }
+
+    /**
+     * Se o próprio desfazer falhar (banco fora, por exemplo), a pendência fica {@code PENDENTE} e a exceção
+     * do gateway continua sendo a que sobe: a falha do desfazer vai junto como suprimida e no log.
+     */
+    private void desfazerReservaSemPerder(Reserva reserva, GatewayIndisponivelException erroGateway) {
+        try {
+            transacao.executeWithoutResult(status -> desfazerReserva(reserva));
+        } catch (RuntimeException e) {
+            log.error("não foi possível desfazer a reserva da assinatura {} depois de o gateway não cobrar",
+                    reserva.assinaturaId(), e);
+            erroGateway.addSuppressed(e);
+        }
     }
 
     /** Gateway fora do ar antes de receber a cobrança: nada foi cobrado, a pendência vira {@code CANCELADA}. */
@@ -183,12 +206,7 @@ public class AssinarGoldUseCase {
             return Optional.empty();
         }
 
-        // Cartão salvo: o token já está no MeioPagamento; regravar com bandeira/últimos 4 nulos (o Asaas nem
-        // sempre devolve creditCard na cobrança) apagaria o que a tela mostra.
-        if (reserva.cartaoNovo()) {
-            meioPagamentoService.salvarOuSubstituir(usuarioId, reserva.gatewayToken(), resultado.bandeira(),
-                    resultado.ultimos4());
-        }
+        gravarCartaoNovo(usuarioId, reserva.cartao(), resultado);
 
         assinatura.confirmarAtiva();
         assinatura = assinaturaGoldService.salvar(assinatura);
@@ -202,6 +220,26 @@ public class AssinarGoldUseCase {
         return Optional.of(assinatura);
     }
 
+    /**
+     * Cartão salvo: o token já está no {@link MeioPagamento}, não regrava. Cartão novo só é gravado com
+     * bandeira e últimos 4: o Asaas nem sempre devolve {@code creditCard} na cobrança, as duas colunas são
+     * {@code NOT NULL} e o flush estouraria esta transação depois de o gateway ter cobrado, deixando a
+     * assinatura {@code PENDENTE}. Sem eles, fica o que já estava salvo (no fluxo do
+     * {@code POST /financeiro/gold/cartao}, o {@code TokenizarCartaoUseCase} já gravou esse mesmo token).
+     */
+    private void gravarCartaoNovo(UUID usuarioId, CartaoEscolhido cartao, ResultadoCobranca resultado) {
+        if (!cartao.novo()) {
+            return;
+        }
+        if (resultado.bandeira() == null || resultado.ultimos4() == null) {
+            log.warn("cobrança GOLD aprovada sem bandeira/últimos 4 do cartão; meio de pagamento do usuário {} mantido",
+                    usuarioId);
+            return;
+        }
+        meioPagamentoService.salvarOuSubstituir(usuarioId, cartao.gatewayToken(), resultado.bandeira(),
+                resultado.ultimos4());
+    }
+
     private static void exigirSemCobrancaEmAberto(AssinaturaGold existente) {
         if (existente.estaAtiva()) {
             throw new AssinaturaJaAtivaException();
@@ -211,11 +249,12 @@ public class AssinarGoldUseCase {
         }
     }
 
-    /**
-     * Dados da reserva (passo 1) que o passo 2 (gateway) e o passo 3 (confirmação) precisam.
-     * {@code cartaoNovo}: o token veio na requisição (e é gravado se aprovado), não do {@link MeioPagamento}.
-     */
+    /** Dados da reserva (passo 1) que o passo 2 (gateway) e o passo 3 (confirmação) precisam. */
     private record Reserva(UUID assinaturaId, UUID cobrancaId, String planoNome, long valorCentavos, String moeda,
-            Instant fimCiclo, String chaveIdempotencia, String gatewayToken, boolean cartaoNovo) {
+            Instant fimCiclo, String chaveIdempotencia, CartaoEscolhido cartao) {
+    }
+
+    /** {@code novo}: o token veio na requisição (e é gravado se aprovado), não do {@link MeioPagamento}. */
+    private record CartaoEscolhido(String gatewayToken, boolean novo) {
     }
 }
