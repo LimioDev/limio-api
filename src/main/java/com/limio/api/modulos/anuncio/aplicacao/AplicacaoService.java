@@ -65,6 +65,10 @@ public class AplicacaoService extends BaseService<Aplicacao, UUID, AplicacaoRepo
         return repository.existsByAnuncioIdAndPrestadorIdAndStatusIn(anuncioId, prestadorId, STATUS_ESCOLHIDA);
     }
 
+    public Optional<Aplicacao> buscarEscolhidaVigente(UUID anuncioId) {
+        return repository.findFirstByAnuncioIdAndStatusIn(anuncioId, STATUS_ESCOLHIDA);
+    }
+
     /** Candidaturas ainda sem resposta do Empregador, da mais antiga pra mais nova. */
     public List<Aplicacao> buscarEnviadasDoAnuncio(UUID anuncioId) {
         return repository.findByAnuncioIdAndStatusOrderByDataAplicacaoAscIdAsc(anuncioId, StatusAplicacao.ENVIADA);
@@ -211,6 +215,14 @@ public class AplicacaoService extends BaseService<Aplicacao, UUID, AplicacaoRepo
     public Page<Aplicacao> buscarDoPrestadorPorAba(UUID prestadorId, AbaCandidatura aba, int pagina, int tamanho) {
         return repository.findByPrestadorIdAndStatusIn(prestadorId, aba.status(),
                 PageRequest.of(pagina, tamanho, MAIS_RECENTES));
+    }
+
+    /**
+     * A candidatura escolhida de cada um desses anúncios, mesmo depois de concluídos ou cancelados ({@code escolhidaEm}
+     * nunca é limpo — ETI-86), em lote. Anúncio em que ninguém foi escolhido fica de fora (ETI-71, histórico).
+     */
+    public List<Aplicacao> buscarEscolhidasDosAnuncios(Collection<UUID> anuncioIds) {
+        return anuncioIds.isEmpty() ? List.of() : repository.findByAnuncioIdInAndEscolhidaEmIsNotNull(anuncioIds);
     }
 
     /**
