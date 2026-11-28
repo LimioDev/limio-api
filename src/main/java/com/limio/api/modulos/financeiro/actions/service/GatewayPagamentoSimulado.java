@@ -41,7 +41,7 @@ public class GatewayPagamentoSimulado implements GatewayPagamento {
     public ResultadoCobranca cobrar(UUID usuarioId, String gatewayToken, long valorCentavos, String moeda,
             String chaveIdempotencia) {
         if (tokenIndisponivel.equals(gatewayToken)) {
-            throw new GatewayIndisponivelException();
+            throw GatewayIndisponivelException.naoProcessada();
         }
         if (tokenRecusado.equals(gatewayToken)) {
             return ResultadoCobranca.recusada();

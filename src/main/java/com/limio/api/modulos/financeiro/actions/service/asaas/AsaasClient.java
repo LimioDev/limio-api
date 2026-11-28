@@ -1,9 +1,13 @@
 package com.limio.api.modulos.financeiro.actions.service.asaas;
 
+import java.net.ConnectException;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,6 +34,20 @@ import com.limio.api.modulos.financeiro.excecao.GatewayIndisponivelException;
  * — problema de configuração ou do provedor, não do cartão. Qualquer outro 4xx na criação da cobrança é
  * tratado como recusa do cartão: é o caso dominante desse endpoint quando customer e token já são
  * válidos. Ajustar se o sandbox revelar um código de erro do Asaas que precise de tratamento próprio.
+ *
+ * <p>Na cobrança, a {@link GatewayIndisponivelException} diz se o Asaas pode ter cobrado: não quando a
+ * conexão nem abriu ou a chave foi recusada (401/403); talvez quando a requisição chegou e a resposta se
+ * perdeu (timeout de leitura), veio 5xx ou veio 2xx sem id
+ * ({@link GatewayIndisponivelException#resultadoIncerto()}).
+ *
+ * <p>2xx com id só é cobrança aprovada com {@code status} {@code CONFIRMED}/{@code RECEIVED}. Outro status
+ * ({@code PENDING}, {@code AWAITING_RISK_ANALYSIS}) também é resultado incerto: o GOLD não é ativado e a
+ * pendência espera o aviso do Asaas pelo webhook.
+ *
+ * <p>O timeout de conexão ({@code asaas.connect-timeout}) é menor que o de leitura ({@code asaas.timeout}) de
+ * propósito: o timer de leitura do Spring começa a contar já na conexão e lança um
+ * {@code HttpTimeoutException} genérico. Com os dois iguais, um Asaas inacessível podia vencer pelo timer de
+ * leitura e virar "resultado incerto" sem ter saído nenhum byte.
  */
 @Component
 @ConditionalOnProperty(name = "financeiro.gateway.provedor", havingValue = "asaas")
@@ -37,13 +55,18 @@ public class AsaasClient {
 
     private static final Logger log = LoggerFactory.getLogger(AsaasClient.class);
     private static final String BILLING_TYPE_CARTAO = "CREDIT_CARD";
+    private static final Set<String> STATUS_APROVADOS = Set.of("CONFIRMED", "RECEIVED");
 
     private final RestClient restClient;
 
     public AsaasClient(@Value("${asaas.base-url}") String baseUrl, @Value("${asaas.api-key}") String apiKey,
-            @Value("${asaas.timeout:10s}") Duration timeout) {
+            @Value("${asaas.timeout:10s}") Duration timeout,
+            @Value("${asaas.connect-timeout:3s}") Duration connectTimeout) {
+        if (connectTimeout.compareTo(timeout) >= 0) {
+            throw new IllegalStateException("asaas.connect-timeout precisa ser menor que asaas.timeout");
+        }
         JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(
-                HttpClient.newBuilder().connectTimeout(timeout).build());
+                HttpClient.newBuilder().connectTimeout(connectTimeout).build());
         requestFactory.setReadTimeout(timeout);
         this.restClient = RestClient.builder()
                 .baseUrl(baseUrl)
@@ -62,20 +85,22 @@ public class AsaasClient {
                     .retrieve()
                     .body(ClienteResposta.class);
             if (resposta == null || resposta.id() == null) {
-                throw respostaInvalida("customers");
+                throw respostaInvalida("customers", false);
             }
             return resposta.id();
         } catch (RestClientResponseException e) {
             throw erroDeConfiguracaoOuIndisponivel(e, "customers");
         } catch (RestClientException e) {
             log.warn("Asaas indisponível ao criar customer: {}", e.getMessage());
-            throw new GatewayIndisponivelException();
+            throw GatewayIndisponivelException.naoProcessada();
         }
     }
 
     /**
-     * Cobra {@code valorCentavos} no cartão já tokenizado. {@code externalReference} é a chave de
-     * idempotência: o Asaas recusa uma segunda cobrança com a mesma chave pro mesmo customer.
+     * Cobra {@code valorCentavos} no cartão já tokenizado. {@code externalReference} leva a chave de
+     * idempotência da {@code Cobranca}, pra o aviso do webhook achar a cobrança do LIMIO. Não é idempotência
+     * do lado do Asaas: ele aceita uma segunda cobrança com o mesmo {@code externalReference}, por isso quem
+     * evita cobrar duas vezes é a pendência {@code PENDENTE} do {@code AssinarGoldUseCase}.
      */
     public CobrancaResposta cobrar(String customerId, String creditCardToken, long valorCentavos,
             String externalReference) {
@@ -89,12 +114,21 @@ public class AsaasClient {
                     .retrieve()
                     .body(CobrancaResposta.class);
             if (resposta == null || resposta.id() == null) {
-                throw respostaInvalida("payments");
+                throw respostaInvalida("payments", true);
+            }
+            if (!resposta.aprovada()) {
+                log.warn("Asaas criou a cobrança {} com status {}: aguardando o aviso do webhook", resposta.id(),
+                        resposta.status());
+                throw GatewayIndisponivelException.resultadoIncerto();
             }
             return resposta;
         } catch (RestClientResponseException e) {
             if (configuracaoInvalida(e.getStatusCode())) {
                 throw erroDeConfiguracaoOuIndisponivel(e, "payments");
+            }
+            if (e.getStatusCode().is5xxServerError()) {
+                log.warn("Asaas respondeu {} ao cobrar: {}", e.getStatusCode(), e.getResponseBodyAsString());
+                throw GatewayIndisponivelException.resultadoIncerto();
             }
             // 4xx que não é erro de chave/permissão: recusa do cartão (ex.: saldo insuficiente, cartão
             // expirado) — o chamador decide o que fazer com isso.
@@ -102,8 +136,23 @@ public class AsaasClient {
             return CobrancaResposta.recusada();
         } catch (RestClientException e) {
             log.warn("Asaas indisponível ao cobrar: {}", e.getMessage());
-            throw new GatewayIndisponivelException();
+            throw conexaoNaoAbriu(e) ? GatewayIndisponivelException.naoProcessada()
+                    : GatewayIndisponivelException.resultadoIncerto();
         }
+    }
+
+    /**
+     * A requisição nem saiu (host não resolvido, conexão recusada ou timeout de conexão): o Asaas não
+     * recebeu a cobrança. Qualquer outra falha de I/O pode ter acontecido depois de a cobrança chegar.
+     */
+    static boolean conexaoNaoAbriu(Throwable erro) {
+        for (Throwable causa = erro; causa != null; causa = causa.getCause()) {
+            if (causa instanceof ConnectException || causa instanceof UnknownHostException
+                    || causa instanceof HttpConnectTimeoutException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -126,7 +175,7 @@ public class AsaasClient {
                     .retrieve()
                     .body(TokenizarResposta.class);
             if (resposta == null || resposta.creditCardToken() == null) {
-                throw respostaInvalida("creditCard/tokenize");
+                throw respostaInvalida("creditCard/tokenize", false);
             }
             return resposta;
         } catch (RestClientResponseException e) {
@@ -137,7 +186,7 @@ public class AsaasClient {
             throw new CartaoInvalidoException();
         } catch (RestClientException e) {
             log.warn("Asaas indisponível ao tokenizar cartão: {}", e.getMessage());
-            throw new GatewayIndisponivelException();
+            throw GatewayIndisponivelException.naoProcessada();
         }
     }
 
@@ -148,12 +197,13 @@ public class AsaasClient {
     private GatewayIndisponivelException erroDeConfiguracaoOuIndisponivel(RestClientResponseException e, String recurso) {
         log.error("Asaas respondeu {} em /{} (verifique asaas.api-key/asaas.base-url): {}", e.getStatusCode(),
                 recurso, e.getResponseBodyAsString());
-        return new GatewayIndisponivelException();
+        return GatewayIndisponivelException.naoProcessada();
     }
 
-    private GatewayIndisponivelException respostaInvalida(String recurso) {
+    /** 2xx sem id. {@code incerto}: o recurso cria cobrança, então ela pode ter sido criada mesmo assim. */
+    private GatewayIndisponivelException respostaInvalida(String recurso, boolean incerto) {
         log.error("Asaas devolveu 2xx sem id em /{}", recurso);
-        return new GatewayIndisponivelException();
+        return incerto ? GatewayIndisponivelException.resultadoIncerto() : GatewayIndisponivelException.naoProcessada();
     }
 
     record ClienteRequest(String name, String cpfCnpj, String externalReference) {
@@ -174,8 +224,9 @@ public class AsaasClient {
             return new CobrancaResposta(null, "RECUSADA", null);
         }
 
+        /** Cobrança criada e confirmada. Criada com outro status (análise de risco, por exemplo) não conta. */
         public boolean aprovada() {
-            return id != null;
+            return id != null && status != null && STATUS_APROVADOS.contains(status);
         }
     }
 

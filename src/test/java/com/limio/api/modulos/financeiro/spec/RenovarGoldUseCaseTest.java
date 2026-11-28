@@ -175,7 +175,7 @@ class RenovarGoldUseCaseTest {
     void dadoGatewaySemResposta_quandoExecuta_entaoRegistraFalha() {
         prepararCobranca(cartaoSalvo());
         when(gatewayPagamento.cobrar(any(), any(), any(Long.class), any(), any()))
-                .thenThrow(new GatewayIndisponivelException());
+                .thenThrow(GatewayIndisponivelException.naoProcessada());
 
         useCase.executar();
 
