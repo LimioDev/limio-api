@@ -378,3 +378,78 @@ anúncio), pro app abrir `GET /perfis-publicos/{usuarioId}` (ETI-105). No mural,
 pelo `DetalheDoMural.empregadorId`, sem mexer na porta `ResumoPerfilEmpregador`. Sem migration nem `CodigoErro` novo.
 O chat ganhou o mesmo campo (ver `chat/docs/history/CHANGELOG.md`). Detalhe em
 `../features/ETI-136-usuario-id-nas-telas-do-perfil-publico.md`.
+
+## 2026-11-16 — ETI-138: id da candidatura e reputação no serviço combinado
+
+`ServicoCombinadoResponse` ganhou `candidaturaId` (a candidatura escolhida, o mesmo pros dois lados), pro "Conversar
+com (nome)" abrir `GET /candidaturas/{candidaturaId}/chat`. `outraParte` ganhou `qtdAvaliacoes`/`mediaAvaliacoes` do
+Prestador, só pro Empregador (regra do `gold`), pela `ConsultaAvaliacoes`: fecha o ponto em aberto do ETI-86.
+`canceladoEm` fica pra depois da #38, que grava o `tipoCancelamento`. Sem migration. Detalhe em
+`../features/ETI-138-candidatura-id-no-servico-combinado.md`.
+
+## 2026-11-18 — ETI-96: Prestador cancelar depois de escolhido
+
+`POST /anuncios/{anuncioId}/servico/cancelar-prestador`. Detalhe completo em
+`docs/features/ETI-96-prestador-cancelar-servico.md`.
+
+Serviço `PUBLICADO` ou `EM_ANDAMENTO` com a candidatura `ESCOLHIDA` vai para `ENCERRADO` (sem `tipo_cancelamento`;
+nenhuma migration). A proposta de reagendamento pendente perde o efeito na mesma transação. Em `AGUARDANDO_VALIDACAO`
+o pedido é recusado (409 `SERVICO_ESTADO_INVALIDO`). Sem estorno de cota (RB18) e sem carência (RB36): o caso de uso
+não conhece a porta `ConsumoCotaPrestador`.
+
+Evento próprio, `ServicoCanceladoPeloPrestadorEvent` em `comum/eventos/`, porque o `ServicoCanceladoEvent` do ETI-94
+é do Empregador (tipo, estorno e data vigente). O chat vira somente leitura em `AFTER_COMMIT` com o mesmo motivo
+`SERVICO_CANCELADO`. A autorização usa `escolhidaEm` (permanente), então o escolhido que repete o pedido recebe 409 e
+quem não foi escolhido, 404. Pendência: aviso ao Empregador (US56/ETI-112).
+
+## 2026-11-25 — ETI-114 (review da PR #48): `ConsultaServico.buscarPartes`
+
+`ConsultaServicoService` ganhou `buscarPartes` (`PartesAnuncio` em `comum/portas`) para a denúncia de `moderacao`.
+Diferente de `buscarPorId`, que mostra o Prestador só enquanto o serviço está de pé, o escolhido vem de
+`escolhidaEm` (permanente) e por isso aparece também com o serviço cancelado ou o anúncio encerrado; `noMural` diz se
+o anúncio ainda está `PUBLICADO`.
+
+## 2026-11-20 — ETI-99: reagendar o serviço combinado
+
+Propor, consultar, cancelar, responder (aceitar ou recusar) e expirar a proposta de nova data, em
+`POST /anuncios/{id}/reagendamentos`, `GET /reagendamentos/{id}`, `POST /reagendamentos/{id}/cancelar` e
+`POST /reagendamentos/{id}/responder`, mais o job de expiração. Detalhe completo em
+`docs/features/ETI-99-reagendar-o-servico.md`.
+
+Reaproveitou `Reagendamento` (TICKET-0049) e a carência do ETI-94: o aceite grava `respondidoEm` e troca
+`dataHoraPretendida`, e o cancelamento do Empregador passa a cair em `TARDIO` de ponta a ponta, com a antecedência de 24h
+sobre a nova data. O contador de aceitos é `COUNT(status = ACEITO)`, sem coluna nova no `Anuncio`; limite (2) e prazo de
+resposta (24h) viraram propriedades. Migration `V40` (proponente, `expira_em`, marca de proposta depois da data vigente e
+os índices parciais). Estados novos `EXPIRADO` e `SEM_EFEITO`: o "serviço deixou de estar combinado" (iniciar, cancelar,
+conta encerrada, check-out e validar) passou a um ponto único, `ReagendamentoService.encerrarPendentesSemEfeito`, e o
+`cancelarSemEfeito` antigo saiu.
+
+Tudo toma a trava `ANUNCIO` primeiro; nas rotas por id da proposta o `anuncioId` sai de consulta escalar antes da trava.
+O Prestador é reconhecido como parte pela escolha permanente (`buscarPrestadorEscolhido`), e não pela candidatura
+ativa: o teste de concorrência mostrou que, depois de o serviço ser cancelado, ele receberia 404 em vez do 409 de
+estado. Proposta vencida e ainda não expirada pelo job devolve `PROPOSTA_EXPIRADA` e só o job grava `EXPIRADO`.
+
+Pendências: a conclusão por silêncio (ETI-98) deve checar `existePendente` depois da trava e antes de `Anuncio.validar`
+(contrato fixado em `ReagendamentoPendenteGanchoStoryTest`), e definir a data de referência do silêncio; o cancelamento
+do serviço pelo Prestador (ETI-96/97) deve chamar o ponto único de encerramento; os eventos de reagendamento ainda não
+têm ouvinte em `notificacao` (US56).
+
+## 2026-11-25 — ETI-98: conclusão automática por silêncio
+
+Job que conclui o serviço combinado 24h depois da data vigente sem check-out, validação nem cancelamento, e o que ficou
+24h em `AGUARDANDO_VALIDACAO` depois do check-out. Não conclui com proposta de reagendamento pendente (o gancho deixado
+pela ETI-99) nem quando uma das partes encerrou a conta. Detalhe completo em
+`docs/features/ETI-98-conclusao-por-silencio.md`.
+
+A conclusão grava `validadoEm` (é dele que `moderacao` abre a janela de avaliação) e `encerradoEm`, que a validação
+manual não preenche. O `ServicoConcluidoEvent` ganhou `origem` (`VALIDACAO` ou `SILENCIO`) para o aviso distinguir os
+dois casos. Sem migration. Na primeira subida, os serviços antigos já vencidos são concluídos em lotes.
+
+## 2026-11-21 — ETI-71: histórico de anúncios e serviços com filtros
+
+Novo `GET /anuncios/historico`, que lista anúncios em estado final (concluído, cancelado, expirado) pelo papel ativo do
+token, com filtros de status e período e paginação. Cancelado e expirado são ambos `ENCERRADO`, então `anuncio` ganhou
+a coluna `causa_encerramento` (V41, enum `CausaEncerramento`, com backfill pelo motivo), gravada em `Anuncio.encerrar`.
+O período usa a data do desfecho, `coalesce(validadoEm, encerradoEm)`, em dias de Brasília. A nota recebida e o
+"pode avaliar" vêm da porta `ConsultaAvaliacoes` (ver o CHANGELOG de `moderacao`). Detalhe e dúvidas em aberto em
+`../features/ETI-71-consultar-historico-com-filtros.md`.

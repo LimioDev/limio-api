@@ -9,8 +9,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.limio.api.modulos.anuncio.reagendamento.ReagendamentoService;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -27,6 +29,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import com.limio.api.comum.eventos.ServicoConcluidoEvent;
+import com.limio.api.comum.eventos.enums.OrigemConclusao;
 import com.limio.api.comum.persistencia.TravaTransacional;
 import com.limio.api.comum.persistencia.enums.EscopoTrava;
 import com.limio.api.modulos.anuncio.Anuncio;
@@ -60,11 +63,14 @@ class ValidarServicoUseCaseTest {
     @Mock
     private TravaTransacional trava;
 
+    @Mock
+    private ReagendamentoService reagendamentoService;
+
     private ValidarServicoUseCase useCase;
 
     @BeforeEach
     void montarUseCase() {
-        useCase = new ValidarServicoUseCase(anuncioService, aplicacaoService, eventos, trava);
+        useCase = new ValidarServicoUseCase(anuncioService, aplicacaoService, reagendamentoService, eventos, trava);
     }
 
     private Anuncio anuncio(StatusAnuncio status) {
@@ -111,7 +117,31 @@ class ValidarServicoUseCaseTest {
         assertThat(evento.getValue().anuncioTitulo()).isEqualTo("Instalar 3 tomadas");
         assertThat(evento.getValue().contratanteId()).isEqualTo(CONTRATANTE_ID);
         assertThat(evento.getValue().prestadorId()).isEqualTo(PRESTADOR_ID);
+        assertThat(evento.getValue().origem()).isEqualTo(OrigemConclusao.VALIDACAO);
         assertThat(evento.getValue().ocorridoEm()).isEqualTo(validado.getValidadoEm());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ModoValidacao.class)
+    void dadoPropostaDeReagendamentoPendente_quandoValida_entaoEncerraSemEfeitoNoMesmoInstante(ModoValidacao modo) {
+        Anuncio anuncio = anuncio(modo == ModoValidacao.PELA_FOTO ? StatusAnuncio.AGUARDANDO_VALIDACAO
+                : StatusAnuncio.PUBLICADO);
+        comAnuncioEEscolhida(anuncio);
+        when(anuncioService.salvar(anuncio)).thenReturn(anuncio);
+
+        Anuncio validado = useCase.executar(ANUNCIO_ID, CONTRATANTE_ID, modo);
+
+        verify(reagendamentoService).encerrarPendentesSemEfeito(List.of(ANUNCIO_ID), validado.getValidadoEm());
+    }
+
+    @Test
+    void dadaValidacaoRecusada_quandoValida_entaoNaoMexeNasPropostasDeReagendamento() {
+        comAnuncioEEscolhida(anuncio(StatusAnuncio.CONCLUIDO));
+
+        assertThatThrownBy(() -> useCase.executar(ANUNCIO_ID, CONTRATANTE_ID, ModoValidacao.PRESENCIAL))
+                .isInstanceOf(ServicoEstadoInvalidoException.class);
+
+        verifyNoInteractions(reagendamentoService);
     }
 
     @Test

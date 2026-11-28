@@ -34,6 +34,7 @@ import com.limio.api.modulos.anuncio.Anuncio;
 import com.limio.api.modulos.anuncio.AnuncioRepository;
 import com.limio.api.modulos.anuncio.aplicacao.Aplicacao;
 import com.limio.api.modulos.anuncio.aplicacao.AplicacaoRepository;
+import com.limio.api.modulos.anuncio.enums.CausaEncerramento;
 import com.limio.api.modulos.anuncio.enums.StatusAnuncio;
 import com.limio.api.modulos.anuncio.enums.StatusAplicacao;
 import com.limio.api.modulos.anuncio.enums.StatusReagendamento;
@@ -48,6 +49,8 @@ import com.limio.api.modulos.chat.Chat;
 import com.limio.api.modulos.chat.ChatRepository;
 import com.limio.api.modulos.chat.mensagem.Mensagem;
 import com.limio.api.modulos.chat.mensagem.MensagemRepository;
+import com.limio.api.modulos.moderacao.avaliacao.Avaliacao;
+import com.limio.api.modulos.moderacao.avaliacao.AvaliacaoRepository;
 
 import tools.jackson.databind.ObjectMapper;
 
@@ -91,6 +94,9 @@ class ConsultarServicoStoryTest {
     private MensagemRepository mensagemRepository;
 
     @Autowired
+    private AvaliacaoRepository avaliacaoRepository;
+
+    @Autowired
     private PasswordEncoder passwordEncoder;
 
     private Usuario empregador;
@@ -129,6 +135,7 @@ class ConsultarServicoStoryTest {
     }
 
     private void limparBase() {
+        avaliacaoRepository.deleteAll();
         mensagemRepository.deleteAll();
         chatRepository.deleteAll();
         reagendamentoRepository.deleteAll();
@@ -174,12 +181,15 @@ class ConsultarServicoStoryTest {
         consultar(token, anuncio.getId())
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.anuncioId", is(anuncio.getId().toString())))
+                .andExpect(jsonPath("$.candidaturaId", is(candidatura.getId().toString())))
                 .andExpect(jsonPath("$.status", is("EM_ANDAMENTO")))
                 .andExpect(jsonPath("$.enderecoCompleto", is("Rua dos Pinheiros, 100, Pinheiros, São Paulo - SP")))
                 .andExpect(jsonPath("$.bairroRegiao", is("Pinheiros")))
                 .andExpect(jsonPath("$.outraParte.nome", is("Rafael Souza")))
                 .andExpect(jsonPath("$.outraParte.telefone", is("+5511999998888")))
                 .andExpect(jsonPath("$.outraParte.gold", is(false)))
+                .andExpect(jsonPath("$.outraParte.qtdAvaliacoes", is(0)))
+                .andExpect(jsonPath("$.outraParte.mediaAvaliacoes", nullValue()))
                 .andExpect(jsonPath("$.escolhidaEm", notNullValue()))
                 .andExpect(jsonPath("$.reagendamentosAceitos", is(0)))
                 .andExpect(jsonPath("$.limiteReagendamentos", is(2)))
@@ -188,15 +198,54 @@ class ConsultarServicoStoryTest {
                 .andExpect(jsonPath("$.mensagensNaoLidas", is(0)));
     }
 
+    /**
+     * ETI-138: a reputação vem da {@code ConsultaAvaliacoes} real (moderacao), sem mock. As avaliações nascem
+     * direto pelo repository, de serviços anteriores do Prestador (anúncios que não precisam existir aqui).
+     */
+    @Test
+    void dadoPrestadorJaAvaliado_quandoEmpregadorConsulta_entaoOutraParteTrazAReputacaoDele() throws Exception {
+        Instant ontem = Instant.now().minus(Duration.ofDays(1));
+        avaliacaoRepository.save(Avaliacao.publicar(UUID.randomUUID(), empregador.getId(), prestador.getId(),
+                PapelUsuario.PRESTADOR, 5, "Pontual e educado.", ontem));
+        avaliacaoRepository.save(Avaliacao.publicar(UUID.randomUUID(), empregador.getId(), prestador.getId(),
+                PapelUsuario.PRESTADOR, 4, null, ontem));
+        String token = logar("maria@example.com");
+
+        consultar(token, anuncio.getId())
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outraParte.qtdAvaliacoes", is(2)))
+                .andExpect(jsonPath("$.outraParte.mediaAvaliacoes", is(4.5)));
+    }
+
     @Test
     void dadoPrestadorEscolhido_quandoConsulta_entao200ComOEmpregadorSemGold() throws Exception {
         String token = logar("rafael@example.com");
 
         consultar(token, anuncio.getId())
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.candidaturaId", is(candidatura.getId().toString())))
                 .andExpect(jsonPath("$.outraParte.nome", is("Maria da Silva")))
                 .andExpect(jsonPath("$.outraParte.telefone", is("+5511999998888")))
-                .andExpect(jsonPath("$.outraParte.gold", nullValue()));
+                .andExpect(jsonPath("$.outraParte.gold", nullValue()))
+                .andExpect(jsonPath("$.outraParte.qtdAvaliacoes", nullValue()))
+                .andExpect(jsonPath("$.outraParte.mediaAvaliacoes", nullValue()));
+    }
+
+    /** ETI-138: "Conversar com (nome)" abre o chat com o candidaturaId devolvido, pelos dois lados. */
+    @Test
+    void dadoCandidaturaIdDoServico_quandoAbreOChatPelosDoisLados_entao200() throws Exception {
+        for (String email : new String[] {"maria@example.com", "rafael@example.com"}) {
+            String token = logar(email);
+            String corpo = consultar(token, anuncio.getId())
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            String candidaturaId = objectMapper.readTree(corpo).get("candidaturaId").asString();
+
+            mockMvc.perform(get("/candidaturas/{id}/chat", candidaturaId)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.candidaturaId", is(candidatura.getId().toString())));
+        }
     }
 
     @Test
@@ -228,23 +277,30 @@ class ConsultarServicoStoryTest {
     @Test
     void dadoPropostaDeReagendamentoPendente_quandoConsulta_entaoTrazNaResposta() throws Exception {
         Instant dataProposta = anuncio.getDataHoraPretendida().plus(Duration.ofDays(2));
-        reagendamentoRepository.save(Reagendamento.builder()
+        UUID proponenteId = UUID.randomUUID();
+        Reagendamento proposta = reagendamentoRepository.save(Reagendamento.builder()
                 .anuncioId(anuncio.getId())
                 .dataAnterior(anuncio.getDataHoraPretendida())
                 .dataProposta(dataProposta)
                 .status(StatusReagendamento.PENDENTE)
                 .justificativa("Imprevisto de agenda")
+                .proponenteId(proponenteId)
+                .expiraEm(Instant.now().plus(Duration.ofDays(1)))
                 .build());
         String token = logar("maria@example.com");
 
         consultar(token, anuncio.getId())
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.propostaPendente.justificativa", is("Imprevisto de agenda")));
+                .andExpect(jsonPath("$.propostaPendente.id", is(proposta.getId().toString())))
+                .andExpect(jsonPath("$.propostaPendente.proponenteId", is(proponenteId.toString())))
+                .andExpect(jsonPath("$.propostaPendente.justificativa", is("Imprevisto de agenda")))
+                .andExpect(jsonPath("$.propostaPendente.expiraEm", notNullValue()));
     }
 
     @Test
     void dadoServicoJaCancelado_quandoPrestadorEscolhidoConsulta_entaoAindaAcessaOHistorico() throws Exception {
         anuncio.setStatus(StatusAnuncio.ENCERRADO);
+        anuncio.setCausaEncerramento(CausaEncerramento.CANCELAMENTO);
         anuncio.setMotivoEncerramento("Cancelado pelo Empregador");
         anuncioRepository.save(anuncio);
         String token = logar("rafael@example.com");

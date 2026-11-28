@@ -9,6 +9,7 @@ import com.limio.api.comum.base.BaseEntity;
 import com.limio.api.comum.eventos.enums.TipoCancelamento;
 import com.limio.api.comum.localizacao.enums.Uf;
 import com.limio.api.comum.portas.EnderecoLocalizado;
+import com.limio.api.modulos.anuncio.enums.CausaEncerramento;
 import com.limio.api.modulos.anuncio.enums.SituacaoCancelamentoServico;
 import com.limio.api.modulos.anuncio.enums.StatusAnuncio;
 
@@ -46,6 +47,7 @@ public class Anuncio extends BaseEntity {
     private static final String MOTIVO_EXCLUSAO_DE_CONTA ="Cancelado por saída de conta";
     private static final String MOTIVO_CANCELAMENTO_PELO_EMPREGADOR = "Cancelado pelo Empregador";
     private static final String MOTIVO_SERVICO_CANCELADO = "Serviço cancelado pelo Empregador";
+    private static final String MOTIVO_SERVICO_CANCELADO_PELO_PRESTADOR = "Serviço cancelado pelo Prestador";
     private static final String MOTIVO_SERVICO_CANCELADO_NA_CARENCIA = "Serviço cancelado pelo Empregador na carência pós-reagendamento";
     private static final String MOTIVO_EXPIRACAO = "Expirado sem candidatos";
 
@@ -131,6 +133,10 @@ public class Anuncio extends BaseEntity {
     private String motivoEncerramento;
 
     @Enumerated(EnumType.STRING)
+    @Column(name = "causa_encerramento", length = 20)
+    private CausaEncerramento causaEncerramento;
+
+    @Enumerated(EnumType.STRING)
     @Column(name = "tipo_cancelamento", length = 20)
     private TipoCancelamento tipoCancelamento;
 
@@ -181,6 +187,19 @@ public class Anuncio extends BaseEntity {
         return switch (status) {
             case CONCLUIDO -> validadoEm;
             case PUBLICADO, EM_ANDAMENTO, AGUARDANDO_VALIDACAO, ENCERRADO -> null;
+        };
+    }
+
+    /**
+     * ETI-71: data do desfecho, a que o histórico mostra, filtra e ordena; {@code null} enquanto o anúncio não chegou a
+     * um estado final. A consulta do histórico repete a regra em JPQL, como {@code coalesce(validadoEm, encerradoEm)}
+     * ({@code AnuncioRepository.HISTORICO_FILTROS}): mudou aqui, muda lá.
+     */
+    public Instant desfechoEm() {
+        return switch (status) {
+            case CONCLUIDO -> validadoEm;
+            case ENCERRADO -> encerradoEm;
+            case PUBLICADO, EM_ANDAMENTO, AGUARDANDO_VALIDACAO -> null;
         };
     }
 
@@ -251,28 +270,56 @@ public class Anuncio extends BaseEntity {
         this.observacaoCheckout = (observacao == null || observacao.isBlank()) ? null : observacao.strip();
     }
 
-    public Optional<Instant> prazoDeValidacao() {
-        if (checkoutEm == null || prazoValidacaoHoras == null)
+    /**
+     * Até quando o Empregador pode validar; vazio sem check-out. Vale o prazo gravado no anúncio e, na falta dele,
+     * {@code padrao}. A resposta do check-out e a conclusão por silêncio leem daqui.
+     */
+    public Optional<Instant> prazoDeValidacao(Duration padrao) {
+        if (checkoutEm == null)
             return Optional.empty();
-        return Optional.of(checkoutEm.plus(Duration.ofHours(prazoValidacaoHoras)));
+        Duration prazo = prazoValidacaoHoras == null ? padrao : Duration.ofHours(prazoValidacaoHoras);
+        return Optional.of(checkoutEm.plus(prazo));
+    }
+
+    public boolean permiteConclusaoPorSilencio(Instant agora, Duration prazoPosAgenda, Duration prazoValidacaoPadrao) {
+        return switch (status) {
+            case PUBLICADO, EM_ANDAMENTO -> !dataHoraPretendida.plus(prazoPosAgenda).isAfter(agora);
+            case AGUARDANDO_VALIDACAO -> prazoDeValidacao(prazoValidacaoPadrao)
+                    .filter(prazo -> !prazo.isAfter(agora))
+                    .isPresent();
+            case CONCLUIDO, ENCERRADO -> false;
+        };
+    }
+
+    public void concluirPorSilencio(Instant agora) {
+        if (!isAberto()) {
+            throw new IllegalStateException("Só um serviço em aberto pode ser concluído por silêncio, mas está " + status);
+        }
+        this.status = StatusAnuncio.CONCLUIDO;
+        this.validadoEm = agora;
+        this.encerradoEm = agora;
     }
 
     /** UC16 (encerrar conta do contratante): tira do mural, não conclui. */
     public void encerrarPorExclusaoDeConta(Instant agora) {
-        encerrar(agora, MOTIVO_EXCLUSAO_DE_CONTA);
+        encerrar(agora, MOTIVO_EXCLUSAO_DE_CONTA, CausaEncerramento.CANCELAMENTO);
     }
 
     /** ETI-63: Empregador cancela antes de escolher alguém. Quem chama já validou o estado do anúncio. */
     public void cancelarPeloEmpregador(Instant agora) {
-        encerrar(agora, MOTIVO_CANCELAMENTO_PELO_EMPREGADOR);
+        encerrar(agora, MOTIVO_CANCELAMENTO_PELO_EMPREGADOR, CausaEncerramento.CANCELAMENTO);
     }
 
     public void cancelarServicoCombinado(Instant agora, TipoCancelamento tipo) {
         encerrar(agora, switch (tipo) {
             case NORMAL -> MOTIVO_SERVICO_CANCELADO;
             case TARDIO -> MOTIVO_SERVICO_CANCELADO_NA_CARENCIA;
-        });
+        }, CausaEncerramento.CANCELAMENTO);
         this.tipoCancelamento = tipo;
+    }
+
+    public void cancelarServicoPeloPrestador(Instant agora) {
+        encerrar(agora, MOTIVO_SERVICO_CANCELADO_PELO_PRESTADOR, CausaEncerramento.CANCELAMENTO);
     }
 
     public boolean temAntecedenciaDe(Duration antecedencia, Instant agora) {
@@ -296,6 +343,26 @@ public class Anuncio extends BaseEntity {
         return temAntecedenciaDe(PRAZO_CANCELAMENTO_SERVICO, agora);
     }
 
+    /**
+     * ETI-99: o status permite reagendar (propor, aceitar). Regra própria do reagendamento, não derivada de {@link
+     * #situacaoParaCancelarServico}: mudar o que o cancelamento aceita não muda isto sem ninguém decidir. {@code switch}
+     * sem {@code default}: um status novo obriga a decidir aqui. Falta ainda a candidatura {@code ESCOLHIDA}, que é de
+     * outro agregado — quem chama confere.
+     */
+    public boolean permiteReagendar() {
+        return switch (status) {
+            case PUBLICADO -> true;
+            case EM_ANDAMENTO, AGUARDANDO_VALIDACAO, CONCLUIDO, ENCERRADO -> false;
+        };
+    }
+
+    public void reagendar(Instant novaDataHora) {
+        if (!permiteReagendar()) {
+            throw new IllegalStateException("Só um serviço combinado (PUBLICADO) pode ser reagendado, mas está " + status);
+        }
+        this.dataHoraPretendida = novaDataHora;
+    }
+
     /** ETI-86: "até quando o Empregador pode cancelar" — o último instante em que {@link #permiteCancelarServico} vale. */
     public Instant prazoCancelamentoServicoEm() {
         return dataHoraPretendida.minus(PRAZO_CANCELAMENTO_SERVICO);
@@ -313,13 +380,14 @@ public class Anuncio extends BaseEntity {
     }
 
     public void expirar(Instant agora) {
-        encerrar(agora, MOTIVO_EXPIRACAO);
+        encerrar(agora, MOTIVO_EXPIRACAO, CausaEncerramento.EXPIRACAO);
     }
 
-    private void encerrar(Instant agora, String motivo) {
+    private void encerrar(Instant agora, String motivo, CausaEncerramento causa) {
         this.status = StatusAnuncio.ENCERRADO;
         this.encerradoEm = agora;
         this.motivoEncerramento = motivo;
+        this.causaEncerramento = causa;
     }
 
     /**

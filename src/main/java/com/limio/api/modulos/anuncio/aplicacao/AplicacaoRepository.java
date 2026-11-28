@@ -19,6 +19,10 @@ import jakarta.persistence.LockModeType;
 
 public interface AplicacaoRepository extends BaseRepository<Aplicacao, UUID> {
 
+    @Query("select a.id from Aplicacao a where a.prestadorId = :prestadorId and a.status in :status")
+    List<UUID> findIdsByPrestadorIdAndStatusIn(@Param("prestadorId") UUID prestadorId,
+            @Param("status") List<StatusAplicacao> status);
+
     List<Aplicacao> findByPrestadorIdAndStatusIn(UUID prestadorId, List<StatusAplicacao> status);
 
     /** Usa {@code idx_aplicacao_prestador_status} — histórico resumido do perfil público (ETI-105). */
@@ -91,6 +95,9 @@ public interface AplicacaoRepository extends BaseRepository<Aplicacao, UUID> {
 
     /** {@code escolhidaEm} nunca é limpo, mesmo depois do serviço concluir ou cancelar (ETI-86). */
     Optional<Aplicacao> findFirstByAnuncioIdAndEscolhidaEmIsNotNull(UUID anuncioId);
+
+    /** Candidaturas que chegaram a ser escolhidas nesses anúncios, numa consulta só (histórico, ETI-71). */
+    List<Aplicacao> findByAnuncioIdInAndEscolhidaEmIsNotNull(Collection<UUID> anuncioIds);
 
     /**
      * Conta pelo {@code Anuncio.status = CONCLUIDO}, não por um status próprio da candidatura: nenhum
