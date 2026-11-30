@@ -47,10 +47,10 @@ não tenha limite de escolhas no mês.
   segurança se essa checagem falhar sob corrida real.
 - **Gateway indisponível**: se o gateway não recebeu a cobrança (conexão recusada, chave inválida),
   `AssinaturaGold` vira `CANCELADA` e `Cobranca` vira `FALHOU`, e o Prestador pode tentar de novo. Se o
-  resultado é incerto (timeout de leitura, 5xx, resposta sem id), o gateway pode ter cobrado: a linha fica
-  `PENDENTE`. Nos dois casos, `GATEWAY_INDISPONIVEL` (503).
-- **Pendência sem reconciliação automática**: resultado incerto do gateway ou falha entre cobrar e
-  confirmar deixa a linha `PENDENTE` — o webhook do Asaas só loga hoje, reconciliação é manual (ETI-85).
+  resultado é incerto (timeout de leitura, 5xx, resposta sem id, cobrança criada sem `CONFIRMED`/`RECEIVED`),
+  o gateway pode ter cobrado: a linha fica `PENDENTE`. Nos dois casos, `GATEWAY_INDISPONIVEL` (503).
+- **Pendência**: resultado incerto do gateway ou falha entre cobrar e confirmar deixa a linha `PENDENTE` até o
+  aviso do gateway resolver (webhook do Asaas, desde a ETI-85 — ver `ETI-85-renovar-gold.md`).
 - **Gateway**: simulado por padrão (`GatewayPagamentoSimulado`) ou Asaas
   (`financeiro.gateway.provedor=asaas`, `GatewayPagamentoAsaas`). No simulado, tokens
   `financeiro.gateway.token-recusado` e `financeiro.gateway.token-indisponivel` controlam o resultado nos

@@ -65,10 +65,10 @@ import com.limio.api.modulos.financeiro.plano.PlanoService;
  * {@code PENDENTE}.
  *
  * <p>Resultado incerto do gateway ({@link GatewayIndisponivelException#cobrancaPodeTerOcorrido()}: timeout
- * de leitura, 5xx) e falha entre o passo 2 e o 3 (o processo cai, por exemplo) deixam {@code AssinaturaGold}
- * e {@code Cobranca} em {@code PENDENTE}, porque o gateway pode ter cobrado — pendência conhecida, sem
- * reconciliação automática ainda (o webhook do Asaas só loga hoje; card de renovação ETI-85). Até
- * reconciliar, novas tentativas do mesmo usuário recebem {@link CobrancaEmAndamentoException}.
+ * de leitura, 5xx, cobrança criada sem confirmação) e falha entre o passo 2 e o 3 (o processo cai, por exemplo)
+ * deixam {@code AssinaturaGold} e {@code Cobranca} em {@code PENDENTE}, porque o gateway pode ter cobrado, até o
+ * aviso do gateway resolver ({@code ProcessarAvisoPagamentoUseCase}, ETI-85). Até lá, novas tentativas do mesmo
+ * usuário recebem {@link CobrancaEmAndamentoException}.
  */
 @Service
 public class AssinarGoldUseCase {
@@ -186,7 +186,7 @@ public class AssinarGoldUseCase {
         assinaturaGoldService.salvar(assinatura);
 
         Cobranca cobranca = cobrancaService.buscarPorIdOuFalhar(reserva.cobrancaId());
-        cobranca.registrarFalha();
+        cobranca.marcarFalha();
         cobrancaService.salvar(cobranca);
     }
 
